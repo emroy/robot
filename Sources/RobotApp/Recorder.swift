@@ -1,0 +1,221 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import RobotCore
+
+/// Records clicks, typing and scrolling anywhere on the desktop and
+/// turns them into a Routine. Spike scope: single display, left/right
+/// clicks, printable typing, Tab/Return/Escape/Delete keys, scrolling.
+///
+/// Needs two macOS permissions:
+/// - Accessibility (to read element labels under the cursor)
+/// - Input Monitoring (to receive the event tap)
+final class Recorder: ObservableObject {
+    @Published private(set) var isRecording = false
+    @Published private(set) var steps: [Step] = []
+    @Published private(set) var status = "Idle"
+    @Published private(set) var lastSavedPath: String?
+
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var typedBuffer = ""
+
+    // MARK: - Permissions
+
+    /// Returns true when both permissions are already granted.
+    /// Otherwise triggers the system prompts and returns false;
+    /// the user grants access in System Settings, then retries.
+    func requestPermissions() -> Bool {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        let accessibility = AXIsProcessTrustedWithOptions(options)
+        let inputMonitoring = CGPreflightListenEventAccess() || CGRequestListenEventAccess()
+        if !accessibility || !inputMonitoring {
+            status = "Grant Accessibility + Input Monitoring in System Settings, then record again."
+            return false
+        }
+        return true
+    }
+
+    // MARK: - Start / stop
+
+    func start() {
+        guard !isRecording else { return }
+        guard requestPermissions() else { return }
+
+        steps = []
+        typedBuffer = ""
+        lastSavedPath = nil
+
+        let mask: CGEventMask =
+            (1 << CGEventType.leftMouseDown.rawValue) |
+            (1 << CGEventType.rightMouseDown.rawValue) |
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.scrollWheel.rawValue)
+
+        let callback: CGEventTapCallBack = { _, type, event, userInfo in
+            guard let userInfo else { return Unmanaged.passUnretained(event) }
+            let recorder = Unmanaged<Recorder>.fromOpaque(userInfo).takeUnretainedValue()
+            recorder.handle(type: type, event: event)
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .listenOnly,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else {
+            status = "Could not create event tap. Check Input Monitoring permission."
+            return
+        }
+
+        eventTap = tap
+        runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        isRecording = true
+        status = "Recording… do the task, then stop."
+    }
+
+    func stop() {
+        guard isRecording else { return }
+        flushTypedBuffer()
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        eventTap = nil
+        runLoopSource = nil
+        isRecording = false
+        status = "Recorded \(steps.count) steps."
+        saveRoutine()
+    }
+
+    // MARK: - Event handling
+
+    private func handle(type: CGEventType, event: CGEvent) {
+        // The tap can be disabled by the system if it is too slow;
+        // re-enable and carry on.
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isRecording else { return }
+            switch type {
+            case .leftMouseDown, .rightMouseDown:
+                self.flushTypedBuffer()
+                self.recordClick(at: event.location)
+            case .keyDown:
+                self.recordKey(event)
+            case .scrollWheel:
+                self.flushTypedBuffer()
+                let delta = Int(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
+                if delta != 0 {
+                    self.steps.append(.scroll(deltaY: delta))
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func recordClick(at point: CGPoint) {
+        var anchors: [Anchor] = []
+
+        // Accessibility anchor: role + title of the element under the cursor.
+        let systemWide = AXUIElementCreateSystemWide()
+        var element: AXUIElement?
+        let result = AXUIElementCopyElementAtPosition(
+            systemWide, Float(point.x), Float(point.y), &element)
+        if result == .success, let element {
+            let role = copyStringAttribute(element, kAXRoleAttribute) ?? "unknown"
+            let title = copyStringAttribute(element, kAXTitleAttribute)
+                ?? copyStringAttribute(element, kAXDescriptionAttribute)
+                ?? copyStringAttribute(element, kAXValueAttribute)
+            if let title, !title.isEmpty {
+                anchors.append(.accessibility(role: role, title: title))
+            }
+        }
+
+        // Position anchor: normalized to the main screen, as a fallback.
+        if let screen = NSScreen.main {
+            let frame = screen.frame
+            anchors.append(.position(
+                x: Double(point.x / frame.width),
+                y: Double(point.y / frame.height)))
+        }
+
+        steps.append(.click(ClickStep(anchors: anchors)))
+    }
+
+    private func copyStringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success
+        else { return nil }
+        return value as? String
+    }
+
+    private func recordKey(_ event: CGEvent) {
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        switch keyCode {
+        case 48: flushTypedBuffer(); steps.append(.key("Tab"))
+        case 36, 76: flushTypedBuffer(); steps.append(.key("Return"))
+        case 53: flushTypedBuffer(); steps.append(.key("Escape"))
+        case 51: // Delete: edit the buffer instead of recording a step.
+            if !typedBuffer.isEmpty { typedBuffer.removeLast() }
+        default:
+            var length = 0
+            var chars = [UniChar](repeating: 0, count: 8)
+            event.keyboardGetUnicodeString(
+                maxStringLength: chars.count,
+                actualStringLength: &length,
+                unicodeString: &chars)
+            if length > 0 {
+                typedBuffer += String(utf16CodeUnits: chars, count: length)
+            }
+        }
+    }
+
+    private func flushTypedBuffer() {
+        guard !typedBuffer.isEmpty else { return }
+        steps.append(.type(typedBuffer))
+        typedBuffer = ""
+    }
+
+    // MARK: - Saving
+
+    private func saveRoutine() {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        let name = "routine-\(formatter.string(from: Date()))"
+        let routine = Routine(name: name, steps: steps)
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(routine) else {
+            status = "Recorded \(steps.count) steps, but encoding failed."
+            return
+        }
+
+        let documents = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first!
+        let folder = documents.appendingPathComponent("Robot/routines", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: folder, withIntermediateDirectories: true)
+            let file = folder.appendingPathComponent("\(name).json")
+            try data.write(to: file)
+            lastSavedPath = file.path
+            status = "Saved \(steps.count) steps to \(file.path)"
+        } catch {
+            status = "Recorded \(steps.count) steps, but saving failed: \(error.localizedDescription)"
+        }
+    }
+}
