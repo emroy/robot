@@ -12,7 +12,7 @@ public protocol AnchorResolver {
     func resolve(_ anchor: Anchor) -> CGPoint?
 }
 
-public struct PlannedAction: Equatable {
+public struct PlannedAction {
     public var description: String
     public var point: CGPoint?
     public var approvalRequired: Bool
