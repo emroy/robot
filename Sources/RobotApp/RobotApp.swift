@@ -12,6 +12,7 @@ struct RobotApp: App {
 
 struct ContentView: View {
     @StateObject private var recorder = Recorder()
+    @StateObject private var player = Player()
 
     var body: some View {
         VStack(spacing: 16) {
@@ -47,6 +48,48 @@ struct ContentView: View {
                         .font(.system(.body, design: .monospaced))
                 }
                 .frame(minHeight: 160)
+            }
+
+            Divider()
+
+            HStack(spacing: 12) {
+                Button(player.isPlaying ? "Stop playback" : "Play latest routine") {
+                    if player.isPlaying {
+                        player.stop()
+                    } else {
+                        player.playLatest()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(player.isPlaying ? .red : .green)
+                Toggle("Dry run", isOn: $player.dryRun)
+                    .toggleStyle(.switch)
+            }
+
+            if let pending = player.pendingApproval {
+                VStack(spacing: 8) {
+                    Text(pending).font(.headline)
+                    HStack {
+                        Button("Approve") { player.approve() }
+                            .buttonStyle(.borderedProminent)
+                        Button("Skip step") { player.skipStep() }
+                        Button("Stop") { player.stop() }
+                    }
+                }
+                .padding(8)
+                .background(Color.yellow.opacity(0.2))
+                .cornerRadius(8)
+            }
+
+            Text(player.status)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
+            if !player.log.isEmpty {
+                List(player.log, id: \.self) { line in
+                    Text(line).font(.system(.body, design: .monospaced))
+                }
+                .frame(minHeight: 120)
             }
 
             Text("Tip: record a harmless task first, e.g. click in TextEdit and type a sentence. Routines save to ~/Documents/Robot/routines/.")
