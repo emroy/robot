@@ -198,15 +198,17 @@ final class Player: ObservableObject {
     /// anchor recorded (e.g. clicks inside browser content, which expose
     /// no label).
     private func resolveWithWait(_ anchors: [Anchor], number: Int) async -> (CGPoint, String)? {
-        let hasAccessibility = anchors.contains {
-            if case .accessibility = $0 { return true }
-            return false
+        let hasLabel = anchors.contains {
+            switch $0 {
+            case .accessibility, .text: return true
+            case .image, .position: return false
+            }
         }
-        guard hasAccessibility else { return resolve(anchors) }
+        guard hasLabel else { return await resolve(anchors) }
 
         // Up to ~4 seconds: 8 attempts, 500 ms apart.
         for attempt in 0..<8 {
-            if let resolved = resolve(anchors) { return resolved }
+            if let resolved = await resolve(anchors) { return resolved }
             if stopRequested || attempt == 7 { return nil }
             status = "Step \(number): waiting for the element to appear…"
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -214,10 +216,23 @@ final class Player: ObservableObject {
         return nil
     }
 
-    private func resolve(_ anchors: [Anchor]) -> (CGPoint, String)? {
-        let hasAccessibility = anchors.contains {
-            if case .accessibility = $0 { return true }
-            return false
+    private func resolve(_ anchors: [Anchor]) async -> (CGPoint, String)? {
+        let hasLabel = anchors.contains {
+            switch $0 {
+            case .accessibility, .text: return true
+            case .image, .position: return false
+            }
+        }
+        // Recorded position doubles as a hint for choosing between
+        // duplicate texts on screen.
+        var hint: CGPoint?
+        if let screen = NSScreen.main {
+            for anchor in anchors {
+                if case .position(let x, let y) = anchor {
+                    hint = CGPoint(x: x * screen.frame.width,
+                                   y: y * screen.frame.height)
+                }
+            }
         }
         for anchor in anchors {
             switch anchor {
@@ -228,12 +243,17 @@ final class Player: ObservableObject {
             case .position(let x, let y):
                 // See resolveWithWait: never guess a labelled element's
                 // old position.
-                if hasAccessibility { continue }
+                if hasLabel { continue }
                 if let screen = NSScreen.main {
                     return (CGPoint(x: x * screen.frame.width,
                                     y: y * screen.frame.height), "position")
                 }
-            case .text, .image:
+            case .text(let target):
+                let items = await ScreenText.recognize()
+                if let point = ScreenText.find(target, hint: hint, in: items) {
+                    return (point, "text (OCR)")
+                }
+            case .image:
                 continue // Not implemented yet.
             }
         }

@@ -18,6 +18,7 @@ final class Recorder: ObservableObject {
     @Published private(set) var lastSavedPath: String?
     @Published private(set) var accessibilityGranted = AXIsProcessTrusted()
     @Published private(set) var inputMonitoringGranted = CGPreflightListenEventAccess()
+        screenRecordingGranted = CGPreflightScreenCaptureAccess()
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -30,10 +31,11 @@ final class Recorder: ObservableObject {
     func refreshPermissions(updateStatus: Bool = false) {
         accessibilityGranted = AXIsProcessTrusted()
         inputMonitoringGranted = CGPreflightListenEventAccess()
+        screenRecordingGranted = CGPreflightScreenCaptureAccess()
         if updateStatus {
             let time = DateFormatter.localizedString(
                 from: Date(), dateStyle: .none, timeStyle: .medium)
-            status = "Permissions checked at \(time): Accessibility \(accessibilityGranted ? "granted" : "missing"), Input Monitoring \(inputMonitoringGranted ? "granted" : "missing")."
+            status = "Permissions checked at \(time): Accessibility \(accessibilityGranted ? "granted" : "missing"), Input Monitoring \(inputMonitoringGranted ? "granted" : "missing"), Screen Recording \(screenRecordingGranted ? "granted" : "missing")."
         }
     }
 
@@ -53,6 +55,7 @@ final class Recorder: ObservableObject {
     // MARK: - Start / stop
 
     func start() {
+        _ = CGRequestScreenCaptureAccess()
         guard !isRecording else { return }
         requestPermissions()
 
@@ -189,6 +192,34 @@ final class Recorder: ObservableObject {
         }
 
         steps.append(.click(ClickStep(anchors: anchors)))
+        let stepIndex = steps.count - 1
+
+        // Text anchor: OCR the screen and name what was clicked. This
+        // is the anchor that works inside browsers, where elements
+        // expose no accessibility label. Inserted before the position
+        // anchor so replay prefers words over coordinates.
+        Task { @MainActor in
+            let items = await ScreenText.recognize()
+            guard let text = ScreenText.textNear(point, in: items),
+                  text.count >= 2,
+                  self.steps.indices.contains(stepIndex),
+                  case .click(var click) = self.steps[stepIndex],
+                  !click.anchors.contains(where: {
+                      if case .text = $0 { return true }
+                      return false
+                  })
+            else { return }
+            let positionIndex = click.anchors.firstIndex {
+                if case .position = $0 { return true }
+                return false
+            } ?? click.anchors.endIndex
+            click.anchors.insert(.text(text), at: positionIndex)
+            // A risky word seen by OCR gates the click too.
+            if ClickStep(anchors: click.anchors).approvalRequired {
+                click.approvalRequired = true
+            }
+            self.steps[stepIndex] = .click(click)
+        }
     }
 
     private func copyStringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {

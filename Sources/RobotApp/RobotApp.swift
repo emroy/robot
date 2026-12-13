@@ -37,6 +37,8 @@ struct ContentView: View {
                     .foregroundStyle(recorder.accessibilityGranted ? .green : .secondary)
                 Label("Input Monitoring", systemImage: recorder.inputMonitoringGranted ? "checkmark.circle.fill" : "xmark.circle")
                     .foregroundStyle(recorder.inputMonitoringGranted ? .green : .secondary)
+                Label("Screen Recording", systemImage: recorder.screenRecordingGranted ? "checkmark.circle.fill" : "xmark.circle")
+                    .foregroundStyle(recorder.screenRecordingGranted ? .green : .secondary)
                 Button("Refresh") { recorder.refreshPermissions(updateStatus: true) }
             }
             .font(.callout)
