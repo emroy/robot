@@ -28,6 +28,15 @@ struct ContentView: View {
             .buttonStyle(.borderedProminent)
             .tint(recorder.isRecording ? .red : .accentColor)
 
+            HStack(spacing: 16) {
+                Label("Accessibility", systemImage: recorder.accessibilityGranted ? "checkmark.circle.fill" : "xmark.circle")
+                    .foregroundStyle(recorder.accessibilityGranted ? .green : .secondary)
+                Label("Input Monitoring", systemImage: recorder.inputMonitoringGranted ? "checkmark.circle.fill" : "xmark.circle")
+                    .foregroundStyle(recorder.inputMonitoringGranted ? .green : .secondary)
+                Button("Refresh") { recorder.refreshPermissions() }
+            }
+            .font(.callout)
+
             Text(recorder.status)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

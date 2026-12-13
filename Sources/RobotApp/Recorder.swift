@@ -16,6 +16,8 @@ final class Recorder: ObservableObject {
     @Published private(set) var steps: [Step] = []
     @Published private(set) var status = "Idle"
     @Published private(set) var lastSavedPath: String?
+    @Published private(set) var accessibilityGranted = AXIsProcessTrusted()
+    @Published private(set) var inputMonitoringGranted = CGPreflightListenEventAccess()
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -23,25 +25,29 @@ final class Recorder: ObservableObject {
 
     // MARK: - Permissions
 
-    /// Returns true when both permissions are already granted.
-    /// Otherwise triggers the system prompts and returns false;
-    /// the user grants access in System Settings, then retries.
-    func requestPermissions() -> Bool {
+    func refreshPermissions() {
+        accessibilityGranted = AXIsProcessTrusted()
+        inputMonitoringGranted = CGPreflightListenEventAccess()
+    }
+
+    /// Triggers the system prompts for anything missing and refreshes
+    /// the published states. Recording is attempted regardless:
+    /// preflight checks can lag a fresh grant until the app relaunches,
+    /// and the event tap itself is the real test.
+    func requestPermissions() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        let accessibility = AXIsProcessTrustedWithOptions(options)
-        let inputMonitoring = CGPreflightListenEventAccess() || CGRequestListenEventAccess()
-        if !accessibility || !inputMonitoring {
-            status = "Grant Accessibility + Input Monitoring in System Settings, then record again."
-            return false
+        _ = AXIsProcessTrustedWithOptions(options)
+        if !CGPreflightListenEventAccess() {
+            _ = CGRequestListenEventAccess()
         }
-        return true
+        refreshPermissions()
     }
 
     // MARK: - Start / stop
 
     func start() {
         guard !isRecording else { return }
-        guard requestPermissions() else { return }
+        requestPermissions()
 
         steps = []
         typedBuffer = ""
@@ -68,7 +74,8 @@ final class Recorder: ObservableObject {
             callback: callback,
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
-            status = "Could not create event tap. Check Input Monitoring permission."
+            refreshPermissions()
+            status = "Could not start recording (Accessibility: \(accessibilityGranted ? "granted" : "missing"), Input Monitoring: \(inputMonitoringGranted ? "granted" : "missing")). If you just granted permission, quit the app (Ctrl+C in Terminal) and run it again — macOS applies new grants on relaunch."
             return
         }
 
