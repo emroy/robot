@@ -1,8 +1,24 @@
+import AppKit
 import SwiftUI
 import RobotCore
 
+/// Launched via `swift run`, the process is not a bundled app, so
+/// macOS may never make its window key: buttons still click, but
+/// keystrokes keep going to Terminal and text fields look dead.
+/// Force regular activation and key-window status on launch.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            NSApp.windows.first?.makeKeyAndOrderFront(nil)
+        }
+    }
+}
+
 @main
 struct RobotApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     var body: some Scene {
         WindowGroup {
             ContentView()
