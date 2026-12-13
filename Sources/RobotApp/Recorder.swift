@@ -27,9 +27,14 @@ final class Recorder: ObservableObject {
 
     // MARK: - Permissions
 
-    func refreshPermissions() {
+    func refreshPermissions(updateStatus: Bool = false) {
         accessibilityGranted = AXIsProcessTrusted()
         inputMonitoringGranted = CGPreflightListenEventAccess()
+        if updateStatus {
+            let time = DateFormatter.localizedString(
+                from: Date(), dateStyle: .none, timeStyle: .medium)
+            status = "Permissions checked at \(time): Accessibility \(accessibilityGranted ? "granted" : "missing"), Input Monitoring \(inputMonitoringGranted ? "granted" : "missing")."
+        }
     }
 
     /// Triggers the system prompts for anything missing and refreshes
