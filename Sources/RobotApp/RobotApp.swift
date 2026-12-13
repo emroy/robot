@@ -16,6 +16,8 @@ struct ContentView: View {
     @StateObject private var library = RoutineLibrary()
     @State private var renameText = ""
     @State private var confirmingDelete = false
+    @State private var variableValues: [String: String] = [:]
+    @State private var newVariableName = ""
 
     var body: some View {
         VStack(spacing: 16) {
@@ -65,14 +67,15 @@ struct ContentView: View {
                     if player.isPlaying {
                         player.stop()
                     } else if let selected = library.selected {
-                        player.play(selected.routine)
-                    } else {
-                        player.playLatest()
+                        player.play(selected.routine, values: variableValues)
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(player.isPlaying ? .red : .green)
-                .disabled(recorder.isRecording && !player.isPlaying)
+                // No selection, no playback: silently playing the
+                // latest routine instead is how the wrong routine runs.
+                .disabled((recorder.isRecording && !player.isPlaying)
+                          || (!player.isPlaying && library.selected == nil))
                 Toggle("Dry run", isOn: $player.dryRun)
                     .toggleStyle(.switch)
                 Stepper("Delay \(player.stepDelay, specifier: "%.1f")s",
@@ -112,6 +115,18 @@ struct ContentView: View {
                 Text("Routines").font(.headline)
                 Spacer()
                 Button("Reload") { library.reload() }
+            }
+
+            if let error = library.lastError {
+                Text(error)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
+            if library.unreadableCount > 0 {
+                Text("\(library.unreadableCount) routine file(s) in ~/Documents/Robot/routines/ could not be read and are not listed.")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.center)
             }
 
             if library.files.isEmpty {
@@ -154,10 +169,47 @@ struct ContentView: View {
                             Text("The routine file moves to the Trash and can be restored from there.")
                         }
                     }
+                    // Renaming/deleting mid-recording or mid-playback
+                    // invites acting on a file that is being written
+                    // or run; the list itself stays browsable.
+                    .disabled(recorder.isRecording || player.isPlaying)
+
+                    let variables = Player.variableNames(in: selected.routine)
+                    if !variables.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Variables").font(.headline)
+                            ForEach(variables, id: \.self) { name in
+                                HStack {
+                                    Text("{{\(name)}}")
+                                        .font(.system(.body, design: .monospaced))
+                                    TextField(name, text: Binding(
+                                        get: { variableValues[name] ?? "" },
+                                        set: { variableValues[name] = $0 }))
+                                        .textFieldStyle(.roundedBorder)
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("Variable name (e.g. chapter)", text: $newVariableName)
+                            .textFieldStyle(.roundedBorder)
+                        Text("then tap → {{var}} on a Type step")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
 
                     List(Array(selected.routine.steps.enumerated()), id: \.offset) { index, step in
-                        Text("\(index + 1). \(describe(step))")
-                            .font(.system(.body, design: .monospaced))
+                        HStack {
+                            Text("\(index + 1). \(describe(step))")
+                                .font(.system(.body, design: .monospaced))
+                            Spacer()
+                            if case .type = step {
+                                Button("→ {{var}}") {
+                                    makeVariable(selected, stepIndex: index)
+                                }
+                                .disabled(newVariableName.trimmingCharacters(in: .whitespaces).isEmpty)
+                            }
+                        }
                     }
                     .frame(minHeight: 100)
                 }
@@ -171,9 +223,39 @@ struct ContentView: View {
         .padding()
         .frame(minWidth: 560, minHeight: 640)
         .onAppear { library.reload() }
-        .onChange(of: recorder.isRecording) { _, recording in
-            if !recording { library.reload() }
+        // Reload when the file is actually written, not when Stop is
+        // pressed: with OCR anchors in flight the save lands seconds
+        // later, and reloading on Stop shows a list missing the new
+        // routine. Select the routine just recorded.
+        .onChange(of: recorder.savedRoutineURL) { _, url in
+            library.reload()
+            if let url { library.selectedID = url }
         }
+        // A rename typed for one routine must not carry over and
+        // rename the next one clicked.
+        .onChange(of: library.selectedID) { _, _ in
+            renameText = ""
+            confirmingDelete = false
+        }
+    }
+
+    /// Turns a typed step into a {{variable}} placeholder, keeping
+    /// any surrounding text: "Chapter 12" with the whole step selected
+    /// becomes "{{chapter}}" if the step was just the value, or the
+    /// recorded text is replaced entirely — edit the JSON for partial
+    /// replacements until step editing exists.
+    private func makeVariable(_ file: RoutineFile, stepIndex: Int) {
+        let name = newVariableName.trimmingCharacters(in: .whitespaces)
+            .filter { $0.isLetter || $0.isNumber || $0 == "_" }
+        guard !name.isEmpty,
+              file.routine.steps.indices.contains(stepIndex),
+              case .type = file.routine.steps[stepIndex]
+        else { return }
+        var routine = file.routine
+        routine.steps[stepIndex] = .type("{{\(name)}}")
+        if !routine.variables.contains(name) { routine.variables.append(name) }
+        library.save(file, routine: routine)
+        newVariableName = ""
     }
 
     private func describe(_ step: Step) -> String {

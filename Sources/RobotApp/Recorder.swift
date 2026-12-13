@@ -16,6 +16,11 @@ final class Recorder: ObservableObject {
     @Published private(set) var steps: [Step] = []
     @Published private(set) var status = "Idle"
     @Published private(set) var lastSavedPath: String?
+    /// Set when a routine file has actually been written. The library
+    /// reloads on this, not on isRecording flipping false: with OCR
+    /// anchors still in flight, Stop returns seconds before the save,
+    /// and reloading then shows a list without the new routine.
+    @Published private(set) var savedRoutineURL: URL?
     @Published private(set) var accessibilityGranted = AXIsProcessTrusted()
     @Published private(set) var inputMonitoringGranted = CGPreflightListenEventAccess()
     @Published private(set) var screenRecordingGranted = CGPreflightScreenCaptureAccess()
@@ -327,10 +332,29 @@ final class Recorder: ObservableObject {
     // MARK: - Saving
 
     private func saveRoutine() {
+        // An empty recording is not a routine; saving it only adds a
+        // dead entry the library then offers to play.
+        guard !steps.isEmpty else {
+            status = "Nothing recorded — no routine saved."
+            return
+        }
+        let documents = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first!
+        let folder = documents.appendingPathComponent("Robot/routines", isDirectory: true)
+
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-        let name = "routine-\(formatter.string(from: Date()))"
+        let base = "routine-\(formatter.string(from: Date()))"
+        // Second-resolution names collide when two recordings stop in
+        // the same second; never overwrite the earlier routine.
+        var name = base
+        var suffix = 2
+        while FileManager.default.fileExists(
+            atPath: folder.appendingPathComponent("\(name).json").path) {
+            name = "\(base)-\(suffix)"
+            suffix += 1
+        }
         let routine = Routine(name: name, steps: steps)
 
         let encoder = JSONEncoder()
@@ -340,15 +364,13 @@ final class Recorder: ObservableObject {
             return
         }
 
-        let documents = FileManager.default.urls(
-            for: .documentDirectory, in: .userDomainMask).first!
-        let folder = documents.appendingPathComponent("Robot/routines", isDirectory: true)
         do {
             try FileManager.default.createDirectory(
                 at: folder, withIntermediateDirectories: true)
             let file = folder.appendingPathComponent("\(name).json")
-            try data.write(to: file)
+            try data.write(to: file, options: .atomic)
             lastSavedPath = file.path
+            savedRoutineURL = file
             status = "Saved \(steps.count) steps to \(file.path)"
         } catch {
             status = "Recorded \(steps.count) steps, but saving failed: \(error.localizedDescription)"

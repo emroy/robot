@@ -55,9 +55,40 @@ final class Player: ObservableObject {
         Task { await playRoutine(routine) }
     }
 
-    func play(_ routine: Routine) {
+    func play(_ routine: Routine, values: [String: String] = [:]) {
         guard !isPlaying else { return }
-        Task { await playRoutine(routine) }
+        Task { await playRoutine(routine, values: values) }
+    }
+
+    static func substitute(_ template: String,
+                           _ values: [String: String]) throws -> String {
+        var result = template
+        let regex = try NSRegularExpression(pattern: #"\{\{(\w+)\}\}"#)
+        let matches = regex.matches(
+            in: template, range: NSRange(template.startIndex..., in: template))
+        for match in matches.reversed() {
+            let name = String(template[Range(match.range(at: 1), in: template)!])
+            guard let value = values[name],
+                  !value.trimmingCharacters(in: .whitespaces).isEmpty
+            else { throw RobotError.missingVariable(name) }
+            result.replaceSubrange(Range(match.range, in: result)!, with: value)
+        }
+        return result
+    }
+
+    /// Variable names used by a routine's typed steps, in order.
+    static func variableNames(in routine: Routine) -> [String] {
+        var names: [String] = []
+        let regex = try? NSRegularExpression(pattern: #"\{\{(\w+)\}\}"#)
+        for step in routine.steps {
+            guard case .type(let text) = step, let regex else { continue }
+            for match in regex.matches(
+                in: text, range: NSRange(text.startIndex..., in: text)) {
+                let name = String(text[Range(match.range(at: 1), in: text)!])
+                if !names.contains(name) { names.append(name) }
+            }
+        }
+        return names
     }
 
     func stop() {
@@ -74,22 +105,26 @@ final class Player: ObservableObject {
         approvalContinuation = nil
     }
 
-    private func playRoutine(_ routine: Routine) async {
+    private func playRoutine(_ routine: Routine, values: [String: String] = [:]) async {
         // Capture dry-run once: toggling it mid-playback must not turn a
         // preview into real clicks (or vice versa) halfway through.
         let isDryRun = dryRun
         log = []
 
-        // Preflight: refuse before clicking anything rather than typing a
-        // literal "{{title}}" placeholder into the target app. The player
-        // has no variable-values UI yet; Planner already refuses these.
-        let usesVariables = routine.steps.contains { step in
-            if case .type(let text) = step { return text.contains("{{") }
-            return false
-        }
-        if usesVariables {
-            status = "This routine uses {{variables}}, which the player can't fill in yet — stopping before clicking anything."
-            log.append("✗ {{variables}} not supported by the player yet")
+        // Substitute {{variables}} in typed steps. Refuse before
+        // clicking anything if a value is missing or empty, rather
+        // than typing a literal "{{title}}" into the target app.
+        var routine = routine
+        do {
+            routine.steps = try routine.steps.map { step in
+                if case .type(let template) = step {
+                    return .type(try Self.substitute(template, values))
+                }
+                return step
+            }
+        } catch {
+            status = "Missing variable value — fill in every {{variable}} field before playing."
+            log.append("✗ missing variable value")
             return
         }
         if routine.steps.isEmpty {
