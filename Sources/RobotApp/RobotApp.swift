@@ -210,7 +210,10 @@ struct ContentView: View {
                     HStack(spacing: 8) {
                         TextField("Variable name (e.g. chapter)", text: $newVariableName)
                             .textFieldStyle(.roundedBorder)
-                        Text("then tap → {{var}} on a Type step")
+                        Button("Add Type step") {
+                            addTypeStep(selected)
+                        }
+                        Text("or tap → {{var}} on a Type step")
                             .font(.caption).foregroundStyle(.secondary)
                     }
 
@@ -260,6 +263,22 @@ struct ContentView: View {
     /// becomes "{{chapter}}" if the step was just the value, or the
     /// recorded text is replaced entirely — edit the JSON for partial
     /// replacements until step editing exists.
+    /// Appends a Type step holding a {{variable}} (or placeholder
+    /// text) to a routine that was recorded with clicks only, so a
+    /// value can be typed at the end of the routine. For typing in
+    /// the middle, record it in place.
+    private func addTypeStep(_ file: RoutineFile) {
+        let name = newVariableName.trimmingCharacters(in: .whitespaces)
+            .filter { $0.isLetter || $0.isNumber || $0 == "_" }
+        var routine = file.routine
+        routine.steps.append(.type(name.isEmpty ? "text" : "{{\(name)}}"))
+        if !name.isEmpty && !routine.variables.contains(name) {
+            routine.variables.append(name)
+        }
+        library.save(file, routine: routine)
+        newVariableName = ""
+    }
+
     private func makeVariable(_ file: RoutineFile, stepIndex: Int) {
         let name = newVariableName.trimmingCharacters(in: .whitespaces)
             .filter { $0.isLetter || $0.isNumber || $0 == "_" }
