@@ -22,6 +22,8 @@ final class Recorder: ObservableObject {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var typedBuffer = ""
+    /// True after clicking a secure (password) field: typing is not recorded.
+    private var suppressTyping = false
 
     // MARK: - Permissions
 
@@ -51,6 +53,7 @@ final class Recorder: ObservableObject {
 
         steps = []
         typedBuffer = ""
+        suppressTyping = false
         lastSavedPath = nil
 
         let mask: CGEventMask =
@@ -125,7 +128,13 @@ final class Recorder: ObservableObject {
                 self.flushTypedBuffer()
                 let delta = Int(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
                 if delta != 0 {
-                    self.steps.append(.scroll(deltaY: delta))
+                    // Trackpads emit a stream of small scroll events;
+                    // coalesce consecutive ones into a single step.
+                    if case .scroll(let previous) = self.steps.last {
+                        self.steps[self.steps.count - 1] = .scroll(deltaY: previous + delta)
+                    } else {
+                        self.steps.append(.scroll(deltaY: delta))
+                    }
                 }
             default:
                 break
@@ -142,16 +151,31 @@ final class Recorder: ObservableObject {
         let result = AXUIElementCopyElementAtPosition(
             systemWide, Float(point.x), Float(point.y), &element)
         if result == .success, let element {
+            // Never record clicks in our own window — that includes the
+            // Stop button itself, which would otherwise be the last step
+            // of every routine.
+            var pid: pid_t = 0
+            if AXUIElementGetPid(element, &pid) == .success,
+               pid == ProcessInfo.processInfo.processIdentifier {
+                return
+            }
             let role = copyStringAttribute(element, kAXRoleAttribute) ?? "unknown"
+            let subrole = copyStringAttribute(element, kAXSubroleAttribute)
+            suppressTyping = (subrole == kAXSecureTextFieldSubrole)
+            // Title/description only, never the element's value: a text
+            // field's value is its contents, which do not belong in a
+            // routine file.
             let title = copyStringAttribute(element, kAXTitleAttribute)
                 ?? copyStringAttribute(element, kAXDescriptionAttribute)
-                ?? copyStringAttribute(element, kAXValueAttribute)
             if let title, !title.isEmpty {
                 anchors.append(.accessibility(role: role, title: title))
             }
+        } else {
+            suppressTyping = false
         }
 
-        // Position anchor: normalized to the main screen, as a fallback.
+        // Position anchor: normalized to the main screen (origin
+        // top-left, matching CGEvent coordinates), as a fallback.
         if let screen = NSScreen.main {
             let frame = screen.frame
             anchors.append(.position(
@@ -171,6 +195,23 @@ final class Recorder: ObservableObject {
 
     private func recordKey(_ event: CGEvent) {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        // Shortcuts (Cmd+C, Ctrl+A, ...) are key steps, not typed text.
+        let flags = event.flags
+        if flags.contains(.maskCommand) || flags.contains(.maskControl) {
+            flushTypedBuffer()
+            var length = 0
+            var chars = [UniChar](repeating: 0, count: 8)
+            event.keyboardGetUnicodeString(
+                maxStringLength: chars.count,
+                actualStringLength: &length,
+                unicodeString: &chars)
+            let key = length > 0
+                ? String(utf16CodeUnits: chars, count: length).uppercased()
+                : "key\(keyCode)"
+            let modifier = flags.contains(.maskCommand) ? "Cmd" : "Ctrl"
+            steps.append(.key("\(modifier)+\(key)"))
+            return
+        }
         switch keyCode {
         case 48: flushTypedBuffer(); steps.append(.key("Tab"))
         case 36, 76: flushTypedBuffer(); steps.append(.key("Return"))
@@ -184,8 +225,16 @@ final class Recorder: ObservableObject {
                 maxStringLength: chars.count,
                 actualStringLength: &length,
                 unicodeString: &chars)
-            if length > 0 {
-                typedBuffer += String(utf16CodeUnits: chars, count: length)
+            if length > 0, !suppressTyping {
+                let text = String(utf16CodeUnits: chars, count: length)
+                // Arrow/function keys arrive as private-use characters;
+                // they are not text and must not pollute the buffer.
+                let isPrivateUse = text.unicodeScalars.contains {
+                    (0xE000...0xF8FF).contains($0.value)
+                }
+                if !isPrivateUse {
+                    typedBuffer += text
+                }
             }
         }
     }
@@ -200,6 +249,7 @@ final class Recorder: ObservableObject {
 
     private func saveRoutine() {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
         let name = "routine-\(formatter.string(from: Date()))"
         let routine = Routine(name: name, steps: steps)

@@ -76,7 +76,7 @@ public enum Anchor: Codable, Equatable {
     case accessibility(role: String, title: String)
     case text(String)
     case image(templateName: String)
-    case position(x: Double, y: Double) // relative to the window, 0...1
+    case position(x: Double, y: Double) // normalized to the display, 0...1, origin top-left
 
     public var kind: String {
         switch self {
