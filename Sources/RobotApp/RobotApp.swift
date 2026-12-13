@@ -213,9 +213,16 @@ struct ContentView: View {
                         Button("Add Type step") {
                             addTypeStep(selected)
                         }
+                        // No name, no step: appending a literal "text"
+                        // step nobody asked for only confuses the list.
+                        .disabled(newVariableName
+                            .trimmingCharacters(in: .whitespaces).isEmpty)
                         Text("or tap → {{var}} on a Type step")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    // Editing a routine's steps mid-recording or
+                    // mid-playback invites acting on the wrong file.
+                    .disabled(recorder.isRecording || player.isPlaying)
 
                     List(Array(selected.routine.steps.enumerated()), id: \.offset) { index, step in
                         HStack {
@@ -226,7 +233,8 @@ struct ContentView: View {
                                 Button("→ {{var}}") {
                                     makeVariable(selected, stepIndex: index)
                                 }
-                                .disabled(newVariableName.trimmingCharacters(in: .whitespaces).isEmpty)
+                                .disabled(newVariableName.trimmingCharacters(in: .whitespaces).isEmpty
+                                          || recorder.isRecording || player.isPlaying)
                             }
                         }
                     }
@@ -255,6 +263,11 @@ struct ContentView: View {
         .onChange(of: library.selectedID) { _, _ in
             renameText = ""
             confirmingDelete = false
+            // Variable values belong to the routine they were typed
+            // for: last run's chapter number must not silently carry
+            // into the next routine (or the next run) selected.
+            variableValues = [:]
+            newVariableName = ""
         }
     }
 
@@ -270,9 +283,10 @@ struct ContentView: View {
     private func addTypeStep(_ file: RoutineFile) {
         let name = newVariableName.trimmingCharacters(in: .whitespaces)
             .filter { $0.isLetter || $0.isNumber || $0 == "_" }
+        guard !name.isEmpty else { return }
         var routine = file.routine
-        routine.steps.append(.type(name.isEmpty ? "text" : "{{\(name)}}"))
-        if !name.isEmpty && !routine.variables.contains(name) {
+        routine.steps.append(.type("{{\(name)}}"))
+        if !routine.variables.contains(name) {
             routine.variables.append(name)
         }
         library.save(file, routine: routine)

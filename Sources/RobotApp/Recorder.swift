@@ -293,15 +293,40 @@ final class Recorder: ObservableObject {
                 ? String(utf16CodeUnits: chars, count: length).uppercased()
                 : "key\(keyCode)"
             let modifier = flags.contains(.maskCommand) ? "Cmd" : "Ctrl"
-            steps.append(.key("\(modifier)+\(key)"))
+            // Arrow/navigation keys report private-use characters,
+            // not letters; name them by keycode so Cmd+Left etc.
+            // replay as cursor movement, not garbage text.
+            let namedKeys: [Int64: String] = [
+                48: "Tab", 36: "Return", 53: "Escape", 51: "Delete",
+                117: "ForwardDelete", 123: "Left", 124: "Right",
+                125: "Down", 126: "Up", 115: "Home", 119: "End",
+            ]
+            steps.append(.key("\(modifier)+\(namedKeys[keyCode] ?? key)"))
             return
         }
         switch keyCode {
         case 48: flushTypedBuffer(); steps.append(.key("Tab"))
         case 36, 76: flushTypedBuffer(); steps.append(.key("Return"))
         case 53: flushTypedBuffer(); steps.append(.key("Escape"))
-        case 51: // Delete: edit the buffer instead of recording a step.
-            if !typedBuffer.isEmpty { typedBuffer.removeLast() }
+        case 51: // Delete (backspace).
+            if !typedBuffer.isEmpty {
+                // Deleting text typed in this burst just edits the
+                // buffer: the net typing is what replay should do.
+                typedBuffer.removeLast()
+            } else {
+                // Deleting text that was already in the field (e.g.
+                // last chapter's title on Patreon) must be recorded,
+                // or replay types the new value after the old one.
+                appendRepeatedKey("Delete")
+            }
+        case 117: // Forward delete.
+            flushTypedBuffer(); appendRepeatedKey("ForwardDelete")
+        case 123: flushTypedBuffer(); steps.append(.key("Left"))
+        case 124: flushTypedBuffer(); steps.append(.key("Right"))
+        case 125: flushTypedBuffer(); steps.append(.key("Down"))
+        case 126: flushTypedBuffer(); steps.append(.key("Up"))
+        case 115: flushTypedBuffer(); steps.append(.key("Home"))
+        case 119: flushTypedBuffer(); steps.append(.key("End"))
         default:
             var length = 0
             var chars = [UniChar](repeating: 0, count: 8)
@@ -321,6 +346,25 @@ final class Recorder: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Consecutive deletes coalesce into one "Delete*N" step, so
+    /// clearing a field does not become twenty steps (and twenty
+    /// step delays) at replay. Player expands the repeat.
+    private func appendRepeatedKey(_ name: String) {
+        if case .key(let last) = steps.last {
+            if last == name {
+                steps[steps.count - 1] = .key("\(name)*2")
+                return
+            }
+            let prefix = "\(name)*"
+            if last.hasPrefix(prefix),
+               let count = Int(last.dropFirst(prefix.count)) {
+                steps[steps.count - 1] = .key("\(name)*\(count + 1)")
+                return
+            }
+        }
+        steps.append(.key(name))
     }
 
     private func flushTypedBuffer() {

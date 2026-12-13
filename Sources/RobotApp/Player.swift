@@ -442,17 +442,29 @@ final class Player: ObservableObject {
             name = String(key.dropFirst(5))
         }
 
+        // "Delete*12" is a coalesced run of deletes recorded while
+        // clearing a field; expand it back to that many presses.
+        var repeats = 1
+        if let star = name.lastIndex(of: "*"),
+           let count = Int(name[name.index(after: star)...]) {
+            repeats = max(1, count)
+            name = String(name[..<star])
+        }
         let keyCodes: [String: CGKeyCode] = [
             "Tab": 48, "Return": 36, "Escape": 53, "Delete": 51, "Space": 49,
+            "ForwardDelete": 117, "Left": 123, "Right": 124,
+            "Down": 125, "Up": 126, "Home": 115, "End": 119,
         ]
         let source = CGEventSource(stateID: .hidSystemState)
         if let code = keyCodes[name] {
+          for _ in 0..<repeats {
             for isDown in [true, false] {
                 let event = CGEvent(
                     keyboardEventSource: source, virtualKey: code, keyDown: isDown)
                 event?.flags = flags
                 event?.post(tap: .cghidEventTap)
             }
+          }
         } else if name.count == 1 {
             // Single-character shortcut: type it with the modifier flags.
             let utf16 = Array(name.lowercased().utf16)
