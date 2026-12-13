@@ -14,6 +14,9 @@ final class Player: ObservableObject {
     @Published private(set) var status = "Idle"
     @Published private(set) var log: [String] = []
     @Published var dryRun = true
+    /// Seconds to pause between steps. Slower is safer: pages and
+    /// apps need time to react before the next click lands.
+    @Published var stepDelay: Double = 1.5
     /// Set while paused at an approval gate; UI shows Approve/Skip/Stop.
     @Published private(set) var pendingApproval: String?
 
@@ -49,7 +52,12 @@ final class Player: ObservableObject {
             status = "No routine found in ~/Documents/Robot/routines/. Record one first."
             return
         }
-        Task { await play(routine) }
+        Task { await playRoutine(routine) }
+    }
+
+    func play(_ routine: Routine) {
+        guard !isPlaying else { return }
+        Task { await playRoutine(routine) }
     }
 
     func stop() {
@@ -66,7 +74,7 @@ final class Player: ObservableObject {
         approvalContinuation = nil
     }
 
-    private func play(_ routine: Routine) async {
+    private func playRoutine(_ routine: Routine) async {
         // Capture dry-run once: toggling it mid-playback must not turn a
         // preview into real clicks (or vice versa) halfway through.
         let isDryRun = dryRun
@@ -104,7 +112,7 @@ final class Player: ObservableObject {
             }
             let ok = await perform(step, number: index + 1, isDryRun: isDryRun)
             if !ok { return }
-            try? await Task.sleep(nanoseconds: 600_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(stepDelay * 1_000_000_000))
         }
         status = isDryRun ? "Dry run complete — nothing was clicked."
                           : "Routine complete."
@@ -184,6 +192,14 @@ final class Player: ObservableObject {
                 return "\(role) '\(title)'"
             }
         }
+        // OCR-only clicks (inside browsers) still deserve a name in the
+        // log and approval prompt — "click element?" tells the user
+        // nothing at the moment they must decide.
+        for anchor in click.anchors {
+            if case .text(let text) = anchor {
+                return "text '\(text)'"
+            }
+        }
         return "element"
     }
 
@@ -206,14 +222,16 @@ final class Player: ObservableObject {
         }
         guard hasLabel else { return await resolve(anchors) }
 
-        // Up to ~4 seconds: 8 attempts, 500 ms apart.
-        for attempt in 0..<8 {
+        // Wait up to ~6 seconds of wall time. Attempts are not a fixed
+        // count: an OCR attempt itself can take a second or more, so
+        // counting attempts would stretch the wait far beyond intent.
+        let deadline = Date().addingTimeInterval(6)
+        while true {
             if let resolved = await resolve(anchors) { return resolved }
-            if stopRequested || attempt == 7 { return nil }
+            if stopRequested || Date() >= deadline { return nil }
             status = "Step \(number): waiting for the element to appear…"
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
-        return nil
     }
 
     private func resolve(_ anchors: [Anchor]) async -> (CGPoint, String)? {
@@ -337,9 +355,23 @@ final class Player: ObservableObject {
 
     private func postClick(at point: CGPoint) {
         let source = CGEventSource(stateID: .hidSystemState)
-        CGEvent(mouseEventSource: source, mouseType: .mouseMoved,
-                mouseCursorPosition: point, mouseButton: .left)?
-            .post(tap: .cghidEventTap)
+        // Glide to the target in small steps instead of teleporting:
+        // hover states and menus react more reliably, and a human
+        // watching can follow (and stop) what is happening.
+        if let current = CGEvent(source: nil)?.location {
+            let steps = 12
+            for i in 1...steps {
+                let t = Double(i) / Double(steps)
+                let intermediate = CGPoint(
+                    x: current.x + (point.x - current.x) * t,
+                    y: current.y + (point.y - current.y) * t)
+                CGEvent(mouseEventSource: source, mouseType: .mouseMoved,
+                        mouseCursorPosition: intermediate, mouseButton: .left)?
+                    .post(tap: .cghidEventTap)
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+        }
+        Thread.sleep(forTimeInterval: 0.15)
         CGEvent(mouseEventSource: source, mouseType: .leftMouseDown,
                 mouseCursorPosition: point, mouseButton: .left)?
             .post(tap: .cghidEventTap)

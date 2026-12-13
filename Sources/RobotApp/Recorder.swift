@@ -25,6 +25,15 @@ final class Recorder: ObservableObject {
     private var typedBuffer = ""
     /// True after clicking a secure (password) field: typing is not recorded.
     private var suppressTyping = false
+    /// OCR text-anchor lookups still in flight. Saving waits for these,
+    /// so stopping right after a click cannot write a routine whose
+    /// file lacks anchors the step list later shows.
+    private var pendingTextAnchors = 0
+    /// Bumped on every start, so a slow OCR result from a previous
+    /// recording can never insert itself into the next one.
+    private var recordingGeneration = 0
+    /// True between Stop and the delayed save finishing.
+    private var isFinishingSave = false
 
     // MARK: - Permissions
 
@@ -56,9 +65,10 @@ final class Recorder: ObservableObject {
 
     func start() {
         _ = CGRequestScreenCaptureAccess()
-        guard !isRecording else { return }
+        guard !isRecording, !isFinishingSave else { return }
         requestPermissions()
 
+        recordingGeneration += 1
         steps = []
         typedBuffer = ""
         suppressTyping = false
@@ -110,8 +120,26 @@ final class Recorder: ObservableObject {
         eventTap = nil
         runLoopSource = nil
         isRecording = false
-        status = "Recorded \(steps.count) steps."
-        saveRoutine()
+        // Text anchors arrive asynchronously after each click. Wait
+        // (briefly) for any still in flight before writing the file,
+        // or a quick Stop saves a routine without them.
+        if pendingTextAnchors > 0 {
+            isFinishingSave = true
+            status = "Finishing text anchors…"
+            Task { @MainActor in
+                var waited = 0
+                while self.pendingTextAnchors > 0 && waited < 50 {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited += 1
+                }
+                self.isFinishingSave = false
+                self.status = "Recorded \(self.steps.count) steps."
+                self.saveRoutine()
+            }
+        } else {
+            status = "Recorded \(steps.count) steps."
+            saveRoutine()
+        }
     }
 
     // MARK: - Event handling
@@ -152,6 +180,11 @@ final class Recorder: ObservableObject {
 
     private func recordClick(at point: CGPoint) {
         var anchors: [Anchor] = []
+        // Clicking into a text field/editor: the words under the cursor
+        // are document contents, not a button label. They must not be
+        // stored as an anchor (privacy, and replay would click that
+        // word in a different document).
+        var clickedTextField = false
 
         // Accessibility anchor: role + title of the element under the cursor.
         let systemWide = AXUIElementCreateSystemWide()
@@ -170,6 +203,9 @@ final class Recorder: ObservableObject {
             let role = copyStringAttribute(element, kAXRoleAttribute) ?? "unknown"
             let subrole = copyStringAttribute(element, kAXSubroleAttribute)
             suppressTyping = (subrole == kAXSecureTextFieldSubrole)
+            clickedTextField = suppressTyping
+                || role == kAXTextFieldRole
+                || role == kAXTextAreaRole
             // Title/description only, never the element's value: a text
             // field's value is its contents, which do not belong in a
             // routine file.
@@ -198,10 +234,17 @@ final class Recorder: ObservableObject {
         // is the anchor that works inside browsers, where elements
         // expose no accessibility label. Inserted before the position
         // anchor so replay prefers words over coordinates.
+        guard !clickedTextField else { return }
+        let generation = recordingGeneration
+        pendingTextAnchors += 1
         Task { @MainActor in
+            defer { self.pendingTextAnchors -= 1 }
             let items = await ScreenText.recognize()
-            guard let text = ScreenText.textNear(point, in: items),
-                  text.count >= 2,
+            guard generation == self.recordingGeneration,
+                  let text = ScreenText.textNear(point, in: items),
+                  // A label, not a line of body text: long OCR lines are
+                  // contents, and replay matching them is fragile.
+                  text.count >= 2, text.count <= 80,
                   self.steps.indices.contains(stepIndex),
                   case .click(var click) = self.steps[stepIndex],
                   !click.anchors.contains(where: {

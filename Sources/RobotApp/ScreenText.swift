@@ -56,35 +56,58 @@ enum ScreenText {
     /// The text at (or nearest to) a point — used at record time to
     /// name what was clicked.
     static func textNear(_ point: CGPoint, in items: [ScreenTextItem]) -> String? {
-        // Prefer text whose bounds contain the click.
-        if let hit = items.first(where: { $0.bounds.insetBy(dx: -4, dy: -4).contains(point) }) {
+        // Prefer text whose bounds contain the click; if several lines
+        // overlap the point, the smallest box is the most specific.
+        let containing = items.filter {
+            $0.bounds.insetBy(dx: -4, dy: -4).contains(point)
+        }
+        if let hit = containing.min(by: {
+            $0.bounds.width * $0.bounds.height
+                < $1.bounds.width * $1.bounds.height
+        }) {
             return hit.text
         }
         // Otherwise the nearest text within a small radius (icon+label
-        // buttons, where the click lands beside the words).
+        // buttons, where the click lands beside the words). Kept tight:
+        // a wider net grabs unrelated nearby headings, and a wrong
+        // anchor is worse than none — replay would click those words.
         let nearest = items.min {
             distance($0.center, point) < distance($1.center, point)
         }
-        if let nearest, distance(nearest.center, point) < 60 {
+        if let nearest, distance(nearest.center, point) < 36 {
             return nearest.text
         }
         return nil
     }
 
-    /// Finds recorded text on screen now. Exact match first, then
-    /// case-insensitive containment; duplicates resolve to the one
-    /// nearest the recorded position hint.
+    /// Finds recorded text on screen now. Normalized exact match first
+    /// (case/punctuation may OCR differently between runs), then the
+    /// target appearing as whole words inside a longer line;
+    /// duplicates resolve to the one nearest the recorded position
+    /// hint. Plain substring matching is deliberately avoided:
+    /// "Publish" must not match "Unpublish" or "Published chapters",
+    /// and "Delete" must not match "Deleted items".
     static func find(_ target: String, hint: CGPoint?,
                      in items: [ScreenTextItem]) -> CGPoint? {
-        let exact = items.filter { $0.text == target }
+        let wanted = normalized(target)
+        guard !wanted.isEmpty else { return nil }
+        let exact = items.filter { normalized($0.text) == wanted }
         let pool = exact.isEmpty
-            ? items.filter { $0.text.localizedCaseInsensitiveContains(target) }
+            ? items.filter { " \(normalized($0.text)) ".contains(" \(wanted) ") }
             : exact
         guard !pool.isEmpty else { return nil }
         if let hint, pool.count > 1 {
             return pool.min { distance($0.center, hint) < distance($1.center, hint) }?.center
         }
         return pool.first?.center
+    }
+
+    /// Lowercased words separated by single spaces, punctuation dropped.
+    private static func normalized(_ text: String) -> String {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
 
     private static func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
@@ -95,7 +118,15 @@ enum ScreenText {
         do {
             let content = try await SCShareableContent.current
             guard let display = content.displays.first else { return nil }
-            let filter = SCContentFilter(display: display, excludingWindows: [])
+            // Exclude our own windows: the step list and playback log
+            // display the very words being searched for ("Publish"),
+            // so OCR would otherwise find — and replay would click —
+            // Robot's own window instead of the target app.
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let ownWindows = content.windows.filter {
+                $0.owningApplication?.processID == ownPID
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
             let configuration = SCStreamConfiguration()
             configuration.width = display.width
             configuration.height = display.height
