@@ -18,7 +18,7 @@ final class Recorder: ObservableObject {
     @Published private(set) var lastSavedPath: String?
     @Published private(set) var accessibilityGranted = AXIsProcessTrusted()
     @Published private(set) var inputMonitoringGranted = CGPreflightListenEventAccess()
-        screenRecordingGranted = CGPreflightScreenCaptureAccess()
+    @Published private(set) var screenRecordingGranted = CGPreflightScreenCaptureAccess()
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
