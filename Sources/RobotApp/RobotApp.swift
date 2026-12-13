@@ -28,6 +28,9 @@ struct ContentView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(recorder.isRecording ? .red : .accentColor)
+            // Never record while playing: the player's synthetic clicks
+            // and typing would be captured into the new routine.
+            .disabled(player.isPlaying)
 
             HStack(spacing: 16) {
                 Label("Accessibility", systemImage: recorder.accessibilityGranted ? "checkmark.circle.fill" : "xmark.circle")
@@ -62,8 +65,10 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(player.isPlaying ? .red : .green)
+                .disabled(recorder.isRecording && !player.isPlaying)
                 Toggle("Dry run", isOn: $player.dryRun)
                     .toggleStyle(.switch)
+                    .disabled(player.isPlaying)
             }
 
             if let pending = player.pendingApproval {

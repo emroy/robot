@@ -67,10 +67,31 @@ final class Player: ObservableObject {
     }
 
     private func play(_ routine: Routine) async {
+        // Capture dry-run once: toggling it mid-playback must not turn a
+        // preview into real clicks (or vice versa) halfway through.
+        let isDryRun = dryRun
+        log = []
+
+        // Preflight: refuse before clicking anything rather than typing a
+        // literal "{{title}}" placeholder into the target app. The player
+        // has no variable-values UI yet; Planner already refuses these.
+        let usesVariables = routine.steps.contains { step in
+            if case .type(let text) = step { return text.contains("{{") }
+            return false
+        }
+        if usesVariables {
+            status = "This routine uses {{variables}}, which the player can't fill in yet — stopping before clicking anything."
+            log.append("✗ {{variables}} not supported by the player yet")
+            return
+        }
+        if routine.steps.isEmpty {
+            status = "Latest routine '\(routine.name)' has no steps — record a task first."
+            return
+        }
+
         isPlaying = true
         stopRequested = false
-        log = []
-        status = "\(dryRun ? "Dry-running" : "Playing") '\(routine.name)' (\(routine.steps.count) steps)…"
+        status = "\(isDryRun ? "Dry-running" : "Playing") '\(routine.name)' (\(routine.steps.count) steps)…"
         defer {
             isPlaying = false
             pendingApproval = nil
@@ -81,30 +102,37 @@ final class Player: ObservableObject {
                 status = "Stopped at step \(index + 1)."
                 return
             }
-            let ok = await perform(step, number: index + 1)
+            let ok = await perform(step, number: index + 1, isDryRun: isDryRun)
             if !ok { return }
             try? await Task.sleep(nanoseconds: 600_000_000)
         }
-        status = dryRun ? "Dry run complete — nothing was clicked."
-                        : "Routine complete."
+        status = isDryRun ? "Dry run complete — nothing was clicked."
+                          : "Routine complete."
     }
 
     /// Returns false when playback should stop (element not found).
-    private func perform(_ step: Step, number: Int) async -> Bool {
+    private func perform(_ step: Step, number: Int, isDryRun: Bool) async -> Bool {
         switch step {
         case .click(let click):
-            guard let (point, via) = resolve(click.anchors) else {
-                status = "Step \(number): element not found — stopping instead of guessing."
-                log.append("\(number). ✗ not found")
+            guard let (point, via) = await resolveWithWait(click.anchors, number: number) else {
+                if stopRequested {
+                    status = "Stopped at step \(number)."
+                } else {
+                    status = "Step \(number): element not found — stopping instead of guessing."
+                    log.append("\(number). ✗ not found")
+                }
                 return false
             }
             let label = describe(click)
-            if click.approvalRequired && !dryRun {
+            if click.approvalRequired && !isDryRun {
                 pendingApproval = "Step \(number): click \(label)?"
                 let approved = await withCheckedContinuation { continuation in
                     approvalContinuation = continuation
                 }
-                if stopRequested { return false }
+                if stopRequested {
+                    status = "Stopped at step \(number)."
+                    return false
+                }
                 if !approved {
                     log.append("\(number). ⏭ skipped \(label) (approval declined)")
                     return true
@@ -112,27 +140,38 @@ final class Player: ObservableObject {
             }
             log.append("\(number). Click \(label) at (\(Int(point.x)),\(Int(point.y))) via \(via)"
                        + (click.approvalRequired ? " [approval gate]" : ""))
-            if !dryRun { postClick(at: point) }
+            if !isDryRun {
+                postClick(at: point)
+                // A Dock click may be launching the app; give it time to
+                // come forward before the next step clicks or types, so
+                // typing cannot land in whatever was behind it.
+                if click.anchors.contains(where: {
+                    if case .accessibility(let role, _) = $0 { return role == "AXDockItem" }
+                    return false
+                }) {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                }
+            }
             return true
 
         case .type(let text):
             log.append("\(number). Type '\(text)'")
-            if !dryRun { postType(text) }
+            if !isDryRun { postType(text) }
             return true
 
         case .key(let key):
             log.append("\(number). Press \(key)")
-            if !dryRun { postKey(key) }
+            if !isDryRun { postKey(key) }
             return true
 
         case .scroll(let deltaY):
             log.append("\(number). Scroll \(deltaY)")
-            if !dryRun { postScroll(deltaY: deltaY) }
+            if !isDryRun { postScroll(deltaY: deltaY) }
             return true
 
         case .wait(let seconds):
             log.append("\(number). Wait \(seconds)s")
-            if !dryRun {
+            if !isDryRun {
                 try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             }
             return true
@@ -150,7 +189,36 @@ final class Player: ObservableObject {
 
     // MARK: - Anchor resolution
 
+    /// Resolves a click, waiting briefly for a labelled element to appear
+    /// (the previous step may have just launched its app). A click that was
+    /// recorded with an accessibility label never falls back to blindly
+    /// clicking its old position: if the label is gone, the element moved,
+    /// was renamed, or its app is not open, and the old coordinates now
+    /// point at something else. Position is only used when it is the sole
+    /// anchor recorded (e.g. clicks inside browser content, which expose
+    /// no label).
+    private func resolveWithWait(_ anchors: [Anchor], number: Int) async -> (CGPoint, String)? {
+        let hasAccessibility = anchors.contains {
+            if case .accessibility = $0 { return true }
+            return false
+        }
+        guard hasAccessibility else { return resolve(anchors) }
+
+        // Up to ~4 seconds: 8 attempts, 500 ms apart.
+        for attempt in 0..<8 {
+            if let resolved = resolve(anchors) { return resolved }
+            if stopRequested || attempt == 7 { return nil }
+            status = "Step \(number): waiting for the element to appear…"
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        return nil
+    }
+
     private func resolve(_ anchors: [Anchor]) -> (CGPoint, String)? {
+        let hasAccessibility = anchors.contains {
+            if case .accessibility = $0 { return true }
+            return false
+        }
         for anchor in anchors {
             switch anchor {
             case .accessibility(let role, let title):
@@ -158,6 +226,9 @@ final class Player: ObservableObject {
                     return (point, "accessibility")
                 }
             case .position(let x, let y):
+                // See resolveWithWait: never guess a labelled element's
+                // old position.
+                if hasAccessibility { continue }
                 if let screen = NSScreen.main {
                     return (CGPoint(x: x * screen.frame.width,
                                     y: y * screen.frame.height), "position")
@@ -169,17 +240,29 @@ final class Player: ObservableObject {
         return nil
     }
 
-    /// Breadth-first search of every running app's accessibility tree
-    /// for an element with the recorded role and title.
+    /// Breadth-first search of running apps' accessibility trees for an
+    /// element with the recorded role and title. The frontmost app is
+    /// searched first (same-titled elements in background apps are not
+    /// the intent), and our own window is never a target.
     private func findAccessibilityElement(role: String, title: String) -> CGPoint? {
         var visited = 0
         let maxVisited = 20_000
-        for app in NSWorkspace.shared.runningApplications
-        where app.activationPolicy == .regular || app.bundleIdentifier == "com.apple.dock" {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let apps = NSWorkspace.shared.runningApplications
+            .filter {
+                $0.processIdentifier != ownPID
+                    && ($0.activationPolicy == .regular
+                        || $0.bundleIdentifier == "com.apple.dock")
+            }
+            .sorted { a, _ in a.processIdentifier == frontmostPID }
+        for app in apps {
             let root = AXUIElementCreateApplication(app.processIdentifier)
             var queue: [AXUIElement] = [root]
-            while !queue.isEmpty && visited < maxVisited {
-                let element = queue.removeFirst()
+            var head = 0
+            while head < queue.count && visited < maxVisited {
+                let element = queue[head]
+                head += 1
                 visited += 1
                 if copyString(element, kAXRoleAttribute) == role {
                     let elementTitle = copyString(element, kAXTitleAttribute)
@@ -216,6 +299,9 @@ final class Player: ObservableObject {
         var size = CGSize.zero
         AXValueGetValue(positionValue as! AXValue, .cgPoint, &point)
         AXValueGetValue(sizeValue as! AXValue, .cgSize, &size)
+        // A zero-size match is a hidden element; clicking its "center"
+        // would land on whatever is actually at that point.
+        guard size.width > 0, size.height > 0 else { return nil }
         return CGPoint(x: point.x + size.width / 2, y: point.y + size.height / 2)
     }
 
