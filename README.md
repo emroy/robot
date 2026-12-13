@@ -32,4 +32,10 @@ Monitoring permissions when recording/replay land.
 ## Status
 
 Scaffold + core ported from the tested Python prototype.
-Recorder/player spike is next. 
+Recorder/player spike is next.
+
+## CI
+
+GitHub Actions (`.github/workflows/swift.yml`) runs `swift build`
+and `swift test` on a macOS runner on every push to `master`, so the
+core is verified even without a local Mac build.

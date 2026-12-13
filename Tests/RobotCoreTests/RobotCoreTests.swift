@@ -39,10 +39,35 @@ final class RobotCoreTests: XCTestCase {
     }
 
     func testAnchorFallback() throws {
-        // Accessibility fails; image anchor saves the first click.
-        let plan = try Planner().plan(routine: routine, values: ["title": "x"],
-                                      resolver: FakeResolver(available: ["image", "accessibility"]))
-        XCTAssertTrue(plan[0].description.contains("via accessibility"))
+        // Accessibility fails; the image anchor saves the click.
+        // Single-click routine: the shared fixture's Publish step has only
+        // an accessibility anchor, so it would (correctly) stop the plan.
+        let clickOnly = Routine(name: "Fallback", steps: [
+            .click(ClickStep(anchors: [.accessibility(role: "button", title: "New chapter"),
+                                       .image(templateName: "new-chapter.png")])),
+        ])
+        let plan = try Planner().plan(routine: clickOnly, values: [:],
+                                      resolver: FakeResolver(available: ["image"]))
+        XCTAssertTrue(plan[0].description.contains("via image"))
+    }
+
+    func testRoutineJSONRoundTripAndApprovalDefault() throws {
+        // A hand-written routine file may omit approvalRequired; decoding
+        // must still gate the Publish click.
+        let json = """
+        {"name":"Publish chapter","variables":["title"],"steps":[
+          {"click":{"_0":{"anchors":[
+            {"accessibility":{"role":"button","title":"Publish"}}]}}}
+        ]}
+        """
+        let decoded = try JSONDecoder().decode(Routine.self, from: Data(json.utf8))
+        guard case .click(let click) = decoded.steps[0] else {
+            return XCTFail("expected a click step")
+        }
+        XCTAssertTrue(click.approvalRequired)
+
+        let reEncoded = try JSONEncoder().encode(decoded)
+        XCTAssertEqual(try JSONDecoder().decode(Routine.self, from: reEncoded), decoded)
     }
 
     func testUnfindableElementStops() {

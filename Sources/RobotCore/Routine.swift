@@ -33,6 +33,25 @@ public struct ClickStep: Codable, Equatable {
         self.approvalRequired = approvalRequired ?? Self.isRisky(anchors: anchors)
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case anchors, approvalRequired
+    }
+
+    // Hand-written routine JSON may omit approvalRequired; default it from
+    // the label so a "Publish" click is gated even when loaded from disk.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        anchors = try container.decode([Anchor].self, forKey: .anchors)
+        approvalRequired = try container.decodeIfPresent(Bool.self, forKey: .approvalRequired)
+            ?? Self.isRisky(anchors: anchors)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(anchors, forKey: .anchors)
+        try container.encode(approvalRequired, forKey: .approvalRequired)
+    }
+
     static let riskyWords = ["publish", "send", "delete", "pay", "buy", "submit", "confirm"]
 
     static func isRisky(anchors: [Anchor]) -> Bool {
