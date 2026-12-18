@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://emroy.github.io/logo.png" width="120" alt="Emroy">
+</p>
+
 # Robot
 
 Teach it once. It repeats it.
